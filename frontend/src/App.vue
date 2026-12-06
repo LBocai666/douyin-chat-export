@@ -1,13 +1,43 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import ConversationList from './components/ConversationList.vue'
 import MessageList from './components/MessageList.vue'
 import SearchBar from './components/SearchBar.vue'
+import ScreenshotView from './components/ScreenshotView.vue'
+
+// 截图模式：后端 headless 浏览器访问 /screenshot?...&token=<临时token>
+const isScreenshotMode = location.pathname === '/screenshot'
 
 const activeConversation = ref(null)
 const searchHighlight = ref('')
 const jumpToSeq = ref(null)
-const sidebarOpen = ref(false)
+const mobileLayout = window.matchMedia('(max-width: 768px)')
+// 手机端还没选会话时直接展开会话列表，省一次点击
+const sidebarOpen = ref(true)
+const syncSidebarLayout = () => { sidebarOpen.value = !mobileLayout.matches || !activeConversation.value }
+mobileLayout.addEventListener('change', syncSidebarLayout)
+onUnmounted(() => mobileLayout.removeEventListener('change', syncSidebarLayout))
+const searchOpen = ref(false)
+// 手机端点结果跳转后，查找面板只隐藏不卸载，再点“查找”能回到原来的结果
+const searchMounted = ref(false)
+const readerLayout = ref(null)
+async function setSearchOpen(open) {
+  const list = readerLayout.value?.querySelector('.msg-list')
+  const bottom = list && list.scrollHeight - list.scrollTop - list.clientHeight < 2
+  const top = list?.getBoundingClientRect().top || 0
+  const anchor = list && [...list.querySelectorAll(':scope > .msg-item')].find(row => row.getBoundingClientRect().bottom > top)
+  const offset = anchor?.getBoundingClientRect().top
+  searchOpen.value = open
+  if (open) searchMounted.value = true
+  await nextTick()
+  if (!list?.isConnected) return
+  if (bottom) list.scrollTop = list.scrollHeight - list.clientHeight
+  else if (anchor?.isConnected) list.scrollTop += anchor.getBoundingClientRect().top - offset
+}
+function closeSearch() {
+  searchMounted.value = false
+  setSearchOpen(false)
+}
 
 // Auth
 const authChecking = ref(true)
@@ -15,6 +45,10 @@ const authenticated = ref(false)
 const loginPassword = ref('')
 const loginError = ref('')
 const authToken = ref(localStorage.getItem('authToken') || '')
+if (isScreenshotMode) {
+  const qsToken = new URLSearchParams(location.search).get('token')
+  if (qsToken) authToken.value = qsToken
+}
 
 async function checkAuth() {
   try {
@@ -63,7 +97,9 @@ window.fetch = function(url, opts = {}) {
   return _origFetch.call(this, url, opts)
 }
 
-onMounted(checkAuth)
+onMounted(() => {
+  if (!isScreenshotMode) checkAuth()
+})
 
 const themes = [
   { id: 'dark',   label: '深蓝', color: '#1a1a2e' },
@@ -84,7 +120,7 @@ function applyTheme(id) {
 function selectConversation(conv) {
   activeConversation.value = conv
   searchHighlight.value = ''
-  sidebarOpen.value = false
+  if (mobileLayout.matches) sidebarOpen.value = false
 }
 
 function onConversationDeleted(convId) {
@@ -98,14 +134,18 @@ function navigateToMessage(item) {
     conv_id: item.conv_id,
     name: item.conv_name || '未知',
   }
-  searchHighlight.value = item.content?.substring(0, 20) || ''
+  searchHighlight.value = item.search_query ?? ''
   jumpToSeq.value = item.seq || null
+  // 手机端查找面板盖住了聊天区，跳转后先收起它（覆盖层，不影响聊天区排版，无需滚动锚定）
+  if (mobileLayout.matches) searchOpen.value = false
 }
 </script>
 
 <template>
+  <!-- Screenshot mode: chrome-less static render for headless capture -->
+  <ScreenshotView v-if="isScreenshotMode" />
   <!-- Loading -->
-  <div v-if="authChecking" class="login-screen">
+  <div v-else-if="authChecking" class="login-screen">
     <div class="login-box">
       <div class="login-loading">Loading...</div>
     </div>
@@ -131,7 +171,7 @@ function navigateToMessage(item) {
   <!-- Main app -->
   <div v-else class="app-layout">
     <div class="sidebar-overlay" :class="{ visible: sidebarOpen }" @click="sidebarOpen = false"></div>
-    <div class="app-sidebar" :class="{ open: sidebarOpen }">
+    <div id="conversation-sidebar" class="app-sidebar" :class="{ open: sidebarOpen }" :inert="!sidebarOpen">
       <ConversationList
         :activeId="activeConversation?.conv_id"
         @select="selectConversation"
@@ -140,9 +180,14 @@ function navigateToMessage(item) {
     </div>
     <div class="app-main">
       <div class="app-toolbar">
-        <button class="sidebar-toggle" @click="sidebarOpen = !sidebarOpen">☰</button>
-        <div class="app-title">抖音聊天记录</div>
-        <SearchBar @navigate="navigateToMessage" />
+        <button class="sidebar-toggle" :aria-label="sidebarOpen ? '收起会话列表' : '展开会话列表'" :title="sidebarOpen ? '收起会话列表' : '展开会话列表'" :aria-expanded="sidebarOpen" aria-controls="conversation-sidebar" @click="sidebarOpen = !sidebarOpen">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+        <div class="app-title"><span>抖音聊天记录</span></div>
+        <button class="search-toggle" :disabled="!activeConversation" :aria-expanded="searchOpen" aria-label="查找聊天记录" title="查找聊天记录" @click="searchOpen ? closeSearch() : setSearchOpen(true)">
+          <svg class="search-toggle-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <span class="search-toggle-label">⌕ 查找聊天记录</span>
+        </button>
         <div class="theme-switcher">
           <button
             v-for="t in themes"
@@ -155,22 +200,55 @@ function navigateToMessage(item) {
           />
         </div>
       </div>
-      <MessageList
-        :conversation="activeConversation"
-        :searchHighlight="searchHighlight"
-        :jumpToSeq="jumpToSeq"
-        @jumped="jumpToSeq = null"
-      />
+      <div ref="readerLayout" class="reader-layout">
+        <MessageList
+          :conversation="activeConversation"
+          :searchHighlight="searchHighlight"
+          :jumpToSeq="jumpToSeq"
+          @jumped="jumpToSeq = null"
+        />
+        <div v-if="searchMounted && activeConversation" v-show="searchOpen" class="search-slot">
+          <SearchBar :convId="activeConversation.conv_id" :convName="activeConversation.name" @navigate="navigateToMessage" @close="closeSearch" />
+        </div>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+/* Allocate the panel once; animate only its contents, without reflowing chat. */
+.search-slot > .search-panel { --panel-offset: 12px; animation: panel-enter .16s cubic-bezier(.2, 0, .2, 1); }
+.app-sidebar.open > :deep(.conv-list) { --panel-offset: -12px; animation: panel-enter .16s cubic-bezier(.2, 0, .2, 1); }
+@keyframes panel-enter {
+  from { opacity: .75; transform: translateX(var(--panel-offset)); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .search-slot > .search-panel, .app-sidebar.open > :deep(.conv-list) { animation: none; }
+}
+
+.reader-layout { display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.reader-layout > .msg-panel { min-width: 0; }
+.search-slot { flex: 0 0 320px; width: 320px; min-height: 0; overflow: hidden; }
+@media (max-width: 800px) {
+  .search-slot { position: absolute; inset: 0 0 0 auto; width: min(340px, 100%); z-index: 120; box-shadow: -8px 0 28px #0003; }
+}
+/* 手机竖屏：查找面板占满聊天区，不留一条看不清的聊天缝 */
+@media (max-width: 600px) {
+  .search-slot { width: 100%; box-shadow: none; }
+}
+.search-toggle { padding: 5px 10px; background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--border-color); border-radius: 6px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.search-toggle-icon { display: none; width: 18px; height: 18px; }
+.search-toggle:hover:not(:disabled), .search-toggle[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+.search-toggle:disabled { opacity: .4; cursor: default; }
+
 .login-screen {
   display: flex;
   align-items: center;
   justify-content: center;
   height: 100vh;
+  height: 100dvh;
+  padding: 16px;
   background: var(--bg-primary);
 }
 .login-box {
@@ -179,7 +257,7 @@ function navigateToMessage(item) {
   background: var(--bg-secondary);
   border-radius: 16px;
   border: 1px solid var(--border-color);
-  min-width: 300px;
+  min-width: min(300px, 100%);
 }
 .login-title {
   font-size: 22px;
@@ -237,6 +315,7 @@ function navigateToMessage(item) {
 .app-layout {
   display: flex;
   height: 100vh;
+  height: 100dvh;
 }
 
 .app-sidebar {
@@ -270,9 +349,15 @@ function navigateToMessage(item) {
   white-space: nowrap;
   color: var(--text-primary);
   letter-spacing: 0.01em;
+  min-width: 0;
+}
+.app-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .app-title::before {
   content: "";
+  flex-shrink: 0;
   width: 9px;
   height: 9px;
   border-radius: 50%;
@@ -280,10 +365,6 @@ function navigateToMessage(item) {
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
-.app-toolbar .search-container {
-  flex: 1;
-  max-width: 400px;
-}
 
 .theme-switcher {
   display: flex;
@@ -312,7 +393,7 @@ function navigateToMessage(item) {
 }
 
 .sidebar-toggle {
-  display: none;
+  display: flex;
   background: none;
   border: none;
   color: var(--text-primary);
@@ -330,6 +411,10 @@ function navigateToMessage(item) {
   display: none;
 }
 
+@media (min-width: 769px) {
+  .app-sidebar:not(.open) { display: none; }
+}
+
 @media (max-width: 768px) {
   .sidebar-toggle {
     display: block;
@@ -340,10 +425,10 @@ function navigateToMessage(item) {
     left: 0;
     top: 0;
     height: 100vh;
+    height: 100dvh;
     z-index: 1000;
     transform: translateX(-100%);
-    transition: transform 0.25s ease;
-    width: 280px;
+    width: min(300px, 85vw);
   }
 
   .app-sidebar.open {
@@ -358,7 +443,6 @@ function navigateToMessage(item) {
     z-index: 999;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.25s ease;
   }
 
   .sidebar-overlay.visible {
@@ -366,10 +450,15 @@ function navigateToMessage(item) {
     pointer-events: auto;
   }
 
+  /* 工具栏压成一行：标题可省略、查找只留图标，主题色点缩小 */
   .app-toolbar {
-    flex-wrap: wrap;
-    padding: 8px 12px;
-    gap: 8px;
+    padding: 6px 10px 6px 4px;
+    gap: 6px;
+    min-height: 48px;
+  }
+
+  .sidebar-toggle {
+    padding: 8px;
   }
 
   .app-title {
@@ -377,16 +466,35 @@ function navigateToMessage(item) {
     font-size: 14px;
   }
 
+  .search-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border-radius: 8px;
+  }
+  .search-toggle-icon { display: block; }
+  .search-toggle-label { display: none; }
+
   .theme-switcher {
-    order: 0;
+    flex-shrink: 0;
     margin-left: 0;
-    gap: 5px;
+    gap: 4px;
   }
 
-  .app-toolbar .search-container {
-    order: 1;
-    flex-basis: 100%;
-    max-width: none;
+  .theme-btn {
+    width: 22px;
+    height: 22px;
+    border: 4px solid var(--bg-secondary);
+    box-sizing: border-box;
+    background-clip: padding-box;
   }
+  .theme-btn.active {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+
 }
 </style>
